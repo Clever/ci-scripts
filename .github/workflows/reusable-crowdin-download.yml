@@ -7,7 +7,7 @@ on:
         type: string
         default: '24'
       prepare_command:
-        description: 'Generates the source catalog before download. Empty skips Lingui install and extraction.'
+        description: 'Generates the source catalog before download. Empty skips Node setup, Lingui install and extraction.'
         type: string
         default: 'npx lingui extract-template'
       localization_branch_name:
@@ -48,6 +48,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
+        if: inputs.prepare_command != ''
         uses: actions/setup-node@v4
         with:
           node-version: ${{ inputs.node-version }}
