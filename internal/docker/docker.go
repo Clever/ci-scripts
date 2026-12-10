@@ -82,6 +82,10 @@ func (d *Docker) Build(ctx context.Context, contextDir, dockerfile string, tags 
 		Dockerfile: dockerfile,
 		// Removes any intermediary build images.
 		Remove: true,
+		// Lets FROM pull base images from our private us-west-2 ECR registry.
+		AuthConfigs: map[string]types.AuthConfig{
+			registryHost(d.ecrCreds.ServerAddress): d.ecrCreds,
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("unable to build image: %v", err)
@@ -154,6 +158,13 @@ func (d *Docker) ecrCredentials(ctx context.Context, region string) error {
 	}
 
 	return nil
+}
+
+// registryHost strips the scheme from an ECR proxy endpoint
+// ("https://<account>.dkr.ecr.<region>.amazonaws.com"), since the docker
+// daemon looks up build credentials by registry hostname.
+func registryHost(endpoint string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(endpoint, "https://"), "http://")
 }
 
 func encodeCreds(cfg types.AuthConfig) string {
