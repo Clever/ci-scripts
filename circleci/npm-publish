@@ -1,43 +1,265 @@
 #!/bin/bash
 
-# Authenticates to NPM and publishes a package.
+# Publishes an npm package to npmjs and, for @clever packages, to Clever's Artifactory registry.
 #
 # Usage:
 #
 #   npm-publish [NPM_TOKEN] [PACKAGE_DIR]
+#   npm-publish [PACKAGE_DIR]           # no npmjs token: Artifactory only
 #
-# Sets up an npmrc file using NPM_TOKEN.
-# Publish the package in directory PACKAGE_DIR.
+# The package is packed once, and that same tarball goes to each registry, so both serve the same
+# bytes. The two publishes are independent: the Artifactory publish doesn't download from, or
+# depend on, npmjs, so it keeps working when npmjs is down and after Clever stops publishing
+# private packages to npmjs (INFRA-1883).
+#
+#   npmjs        Every package, when NPM_TOKEN is given. A failed npmjs publish fails the job,
+#                after the Artifactory publish has been tried.
+#   Artifactory  @clever packages only (npm-hosted accepts only private names). Uses a Publisher
+#                credential from the job's CircleCI OIDC token, which Artifactory issues only to
+#                projects in artifactory/allowlists/publishers.yaml in Clever/tf-core, on their
+#                default branch. Never fails the job: if it can't publish, it warns, and the daily
+#                migrate-npm job in Clever/slingshot copies the version from npmjs while npmjs is
+#                still in use.
+#
+# A version npmjs already had before this run isn't sent to Artifactory, because a rebuilt tarball
+# may not match npmjs's bytes and lockfiles pin npmjs's integrity. migrate-npm copies npmjs's copy.
+#
+# Packages in @clever-gateway, @clever-mcp and @schools-platform are refused: they're private and
+# must never be published to npmjs.
+#
+# Optional environment:
+#   ARTIFACTORY_URL       Default https://cleverinc.jfrog.io
+#   ARTIFACTORY_NPM_REPO  Default npm-hosted
+#
+# Credentials are never printed. The Artifactory credential is written only to a private temporary
+# folder that's deleted when the script exits. Uses node rather than jq, which older images lack.
 
 set -e
 
-# User supplied args
-NPM_TOKEN=$1
-if [[ -z $NPM_TOKEN ]]; then echo "Missing arg1 NPM_TOKEN" && exit 1; fi
-PACKAGE_DIR=$2
-if [[ -z $PACKAGE_DIR ]]; then echo "Missing arg2 PACKAGE_DIR" && exit 1; fi
+# User supplied args. When NPM_TOKEN is empty, `npm-publish $NPM_TOKEN ./` arrives as one argument.
+if [[ $# -eq 1 && -d "$1" ]]; then
+    NPM_TOKEN=""
+    PACKAGE_DIR=$1
+else
+    NPM_TOKEN=$1
+    if [[ -z $NPM_TOKEN ]]; then echo "Missing arg1 NPM_TOKEN" && exit 1; fi
+    PACKAGE_DIR=$2
+    if [[ -z $PACKAGE_DIR ]]; then echo "Missing arg2 PACKAGE_DIR" && exit 1; fi
+fi
 
 NPM_REGISTRY=registry.npmjs.org
 NPMRC=$HOME/.npmrc
-echo "Setting up $NPMRC ..."
+ARTIFACTORY_URL="${ARTIFACTORY_URL:-https://cleverinc.jfrog.io}"
+ARTIFACTORY_URL="${ARTIFACTORY_URL%/}"
+ARTIFACTORY_NPM_REPO="${ARTIFACTORY_NPM_REPO:-npm-hosted}"
+ART_NPM="$ARTIFACTORY_URL/artifactory/api/npm/$ARTIFACTORY_NPM_REPO/"
+PRIVATE_SCOPES="@clever-gateway @clever-mcp @schools-platform"
 
-if [ -f $NPMRC ];
-then
-    echo "$NPMRC already exists, but publish script expects it to not yet exist."
+WORK=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/npm-publish.XXXXXXXX")
+trap 'rm -rf -- "$WORK"' EXIT
+ART_RC="$WORK/artifactory.npmrc"
+
+# ---------------------------------------------------------------------------------------------
+# Helpers
+
+# json_get PATH: prints the string at PATH (such as access_token or errors.0.message) in the JSON
+# on stdin, or nothing.
+json_get() {
+    node -e '
+        let s = "";
+        process.stdin.on("data", (d) => (s += d)).on("end", () => {
+            try {
+                let v = JSON.parse(s);
+                for (const k of process.argv[1].split(".")) v = v == null ? undefined : v[k];
+                if (typeof v === "string") process.stdout.write(v);
+            } catch (e) {}
+        });' "$1"
+}
+
+sha512_of() {
+    node -e 'process.stdout.write("sha512-" + require("crypto").createHash("sha512").update(require("fs").readFileSync(process.argv[1])).digest("base64"))' "$1"
+}
+
+registry_warn() {
+    echo "WARNING: not publishing to Clever's Artifactory registry: $*"
+    echo "  This doesn't fail the job."
+}
+
+# npmjs_state: "published" if npmjs has $SPEC, "missing" if it doesn't, "unknown" if npmjs couldn't
+# be asked (no token, or an error other than 404).
+npmjs_state() {
+    local out err
+    [[ -n "$NPM_TOKEN" ]] || { echo unknown; return 0; }
+    err="$WORK/npmjs-view.err"
+    out=$(npm view "$SPEC" version --registry "https://$NPM_REGISTRY/" 2>"$err" || true)
+    if [[ -n "$out" && "$out" != "undefined" ]]; then
+        echo published
+    elif grep -q "E404" "$err"; then
+        echo missing
+    else
+        echo unknown
+    fi
+}
+
+# get_registry_credential: exchanges the job's CircleCI OIDC token for an Artifactory Publisher
+# credential and writes it to $ART_RC. Returns 1, after a warning, if there isn't one.
+get_registry_credential() {
+    local status attempt reason token scope
+    if [[ -z "${CIRCLE_OIDC_TOKEN_V2:-}" ]]; then
+        registry_warn "this job has no CircleCI OIDC token."
+        return 1
+    fi
+    for attempt in 1 2 3; do
+        rm -f "$WORK/exchange.json"
+        status=$(node -e 'process.stdout.write(JSON.stringify({
+                    grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+                    subject_token_type: "urn:ietf:params:oauth:token-type:id_token",
+                    subject_token: process.env.CIRCLE_OIDC_TOKEN_V2,
+                    provider_name: "circleci"
+                }))' |
+            curl -sS --connect-timeout 10 --max-time 60 -o "$WORK/exchange.json" -w '%{http_code}' \
+                -X POST -H 'Content-Type: application/json' --data-binary @- \
+                "$ARTIFACTORY_URL/access/api/v1/oidc/token" 2>/dev/null) || status=000
+        case "$status" in
+            000 | 429 | 5??) [[ "$attempt" == 3 ]] || sleep $((attempt * 2 + RANDOM % 3)) ;;
+            *) break ;;
+        esac
+    done
+    if [[ "$status" == 000 ]]; then
+        registry_warn "couldn't reach $ARTIFACTORY_URL."
+        return 1
+    fi
+    if [[ "$status" != 200 ]]; then
+        reason=$(json_get errors.0.message <"$WORK/exchange.json" 2>/dev/null | head -c 300)
+        registry_warn "Artifactory gave this project no credential (HTTP $status${reason:+: $reason})."
+        if [[ "$status" == 401 || "$status" == 403 ]]; then
+            echo "  To publish there, add CircleCI project ${CIRCLE_PROJECT_ID:-<project ID>} (${CIRCLE_PROJECT_REPONAME:-this repo}) to"
+            echo "  artifactory/allowlists/publishers.yaml in Clever/tf-core."
+        fi
+        return 1
+    fi
+    token=$(json_get access_token <"$WORK/exchange.json")
+    scope=$(json_get scope <"$WORK/exchange.json")
+    rm -f "$WORK/exchange.json"
+    if [[ -z "$token" ]]; then
+        registry_warn "Artifactory's response had no credential."
+        return 1
+    fi
+    # A listed project on any branch but its default branch, or a project on readers.yaml, gets a
+    # credential that can only install.
+    if [[ -n "$scope" && "$scope" != *ci-publisher-* ]]; then
+        registry_warn "Artifactory issued an install-only credential on ${CIRCLE_BRANCH:-this branch}. Publishing is allowed only on the default_branch in publishers.yaml."
+        return 1
+    fi
+    printf '//%s:_authToken=%s\n' "${ART_NPM#*://}" "$token" >"$ART_RC"
+}
+
+# publish_to_artifactory: never fails the job.
+publish_to_artifactory() {
+    local got
+    get_registry_credential || return 0
+    if [[ -n "$(npm view "$SPEC" version --registry "$ART_NPM" --userconfig "$ART_RC" 2>/dev/null || true)" ]]; then
+        echo "Skipped Clever's Artifactory registry, $SPEC is already published there."
+        return 0
+    fi
+    if ! (cd "$WORK" && npm publish "$TARBALL" --registry "$ART_NPM" --userconfig "$ART_RC"); then
+        registry_warn "npm publish to $ART_NPM failed."
+        return 0
+    fi
+    ART_PUBLISHED=true
+    echo "Published $SPEC to Clever's Artifactory registry."
+    got=$(npm view "$SPEC" dist.integrity --registry "$ART_NPM" --userconfig "$ART_RC" 2>/dev/null || true)
+    if [[ "$got" != "$SRI" ]]; then
+        echo "WARNING: Clever's Artifactory registry's copy of $SPEC doesn't match the packed tarball (packed $SRI, registry ${got:-missing})."
+        echo "  Tell eng-infra. This doesn't fail the job."
+        return 0
+    fi
+    echo "Checked $SPEC: the registry's copy matches the packed tarball."
+}
+
+# ---------------------------------------------------------------------------------------------
+# Main
+
+NAME=$(cd "$PACKAGE_DIR" && node -p 'require("./package.json").name')
+VERSION=$(cd "$PACKAGE_DIR" && node -p 'require("./package.json").version')
+SPEC="$NAME@$VERSION"
+
+for scope in $PRIVATE_SCOPES; do
+    if [[ "$NAME" == "$scope/"* ]]; then
+        echo "Refusing to publish $NAME: $scope is a private Clever scope that must never be published to npmjs."
+        exit 1
+    fi
+done
+
+if [[ -n "$NPM_TOKEN" ]]; then
+    echo "Setting up $NPMRC ..."
+    if [ -f "$NPMRC" ]; then
+        echo "$NPMRC already exists, but publish script expects it to not yet exist."
+        exit 1
+    fi
+    touch "$NPMRC"
+    echo "//$NPM_REGISTRY/:_authToken=$NPM_TOKEN" >>"$NPMRC"
+    echo "always-auth=true" >>"$NPMRC"
+fi
+
+NPMJS=$(npmjs_state)
+TO_NPMJS=false
+TO_ARTIFACTORY=false
+if [[ -n "$NPM_TOKEN" && "$NPMJS" != published ]]; then TO_NPMJS=true; fi
+if [[ "$NAME" == @clever/* && "$NPMJS" != published ]]; then TO_ARTIFACTORY=true; fi
+
+if [[ "$NPMJS" == published ]]; then
+    echo "Skipped publish, package $SPEC already published to npmjs."
+    if [[ "$NAME" == @clever/* ]]; then
+        echo "Not publishing $SPEC to Clever's Artifactory registry: npmjs had it before this run, so the daily migrate-npm job copies npmjs's copy."
+    fi
+    exit 0
+fi
+if [[ "$TO_NPMJS" != true && "$TO_ARTIFACTORY" != true ]]; then
+    echo "Nothing to publish: no npmjs token, and $NAME isn't an @clever package."
     exit 1
 fi
 
-touch $NPMRC
-echo "//$NPM_REGISTRY/:_authToken=$NPM_TOKEN" >> $NPMRC
-echo "always-auth=true" >> $NPMRC
+# Pack once. `npm pack` runs prepack, prepare and postpack, as `npm publish <folder>` does.
+# Publishing a tarball skips prepublishOnly, publish and postpublish, so run those here.
+echo "Packing $SPEC ..."
+(cd "$PACKAGE_DIR" && npm run prepublishOnly --if-present)
+FILENAME=$(cd "$PACKAGE_DIR" && npm pack | tail -n 1)
+mv "$PACKAGE_DIR/$FILENAME" "$WORK/"
+TARBALL="$WORK/$FILENAME"
+SRI=$(sha512_of "$TARBALL")
 
-echo "Publishing package to NPM..."
-_NPM_PACKAGE_NAME=$(cd $PACKAGE_DIR && npm list | head -n 1 | cut -d ' ' -f1)
-_EXISTING_NPM_PKG=$(npm info ${_NPM_PACKAGE_NAME} 2> /dev/null || true)
-if [ "${_EXISTING_NPM_PKG}" = "" ] || [ "${_EXISTING_NPM_PKG}" = "undefined" ]
-then
-    npm publish $PACKAGE_DIR
-    echo "Published successfully."
-else
-    echo "Skipped publish, package ${_NPM_PACKAGE_NAME} already published."
+NPMJS_FAILED=false
+NPMJS_PUBLISHED=false
+ART_PUBLISHED=false
+if [[ "$TO_NPMJS" == true ]]; then
+    echo "Publishing package to NPM..."
+    if (cd "$WORK" && npm publish "$TARBALL" --registry "https://$NPM_REGISTRY/"); then
+        NPMJS_PUBLISHED=true
+        echo "Published successfully."
+    elif [[ "$NPMJS" == unknown ]] && npm view "$SPEC" version --registry "https://$NPM_REGISTRY/" >/dev/null 2>&1; then
+        # npmjs couldn't be asked before, and it turns out to have had this version.
+        echo "Skipped publish, package $SPEC already published to npmjs."
+        if [[ "$TO_ARTIFACTORY" == true ]]; then
+            echo "Not publishing $SPEC to Clever's Artifactory registry: npmjs had it before this run, so the daily migrate-npm job copies npmjs's copy."
+        fi
+        TO_ARTIFACTORY=false
+    else
+        NPMJS_FAILED=true
+        echo "Publishing $SPEC to npmjs failed. Still trying Clever's Artifactory registry."
+    fi
+fi
+
+if [[ "$TO_ARTIFACTORY" == true ]]; then
+    publish_to_artifactory
+elif [[ "$NAME" != @clever/* ]]; then
+    echo "Not publishing $SPEC to Clever's Artifactory registry: only @clever packages are hosted there."
+fi
+
+if [[ "$NPMJS_PUBLISHED" == true || "$ART_PUBLISHED" == true ]]; then
+    (cd "$PACKAGE_DIR" && npm run publish --if-present && npm run postpublish --if-present)
+fi
+
+if [[ "$NPMJS_FAILED" == true ]]; then
+    exit 1
 fi

@@ -36,6 +36,19 @@ Authenticates to NPM and publishes a package.
 $ ./circleci/npm-publish [NPM_TOKEN] [PACKAGE_DIR]
 ```
 
+It packs the package once and publishes that tarball to npmjs and, for `@clever` packages, to
+Clever's Artifactory registry, so both serve the same bytes. The two publishes are independent:
+the Artifactory publish doesn't depend on npmjs, and it runs even if the npmjs publish fails.
+
+- **npmjs**: when `NPM_TOKEN` is given. A failed npmjs publish fails the job, after the Artifactory
+  publish has been tried. With no token (`$NPM_TOKEN` empty), it publishes to Artifactory only.
+- **Artifactory**: uses the job's CircleCI OIDC token. That needs the project in
+  `artifactory/allowlists/publishers.yaml` in Clever/tf-core, and only works on its default
+  branch. It never fails the job: if it can't publish, it prints a warning.
+
+It refuses to publish `@clever-gateway`, `@clever-mcp` and `@schools-platform` packages, which must
+never go to npmjs.
+
 #### Github Release
 
 Publishes content from `[ARTIFACTS_DIR]` as a Github Release.
