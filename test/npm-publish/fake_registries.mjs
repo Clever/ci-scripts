@@ -48,6 +48,8 @@ function load(spec = {}) {
 load();
 
 const sri = (data) => "sha512-" + createHash("sha512").update(data).digest("base64");
+// npm 3 checks downloads against dist.shasum, the sha1 that npmjs and Artifactory also serve.
+const sha1 = (data) => createHash("sha1").update(data).digest("hex");
 
 function send(res, status, body = {}) {
   const bytes = Buffer.from(JSON.stringify(body));
@@ -91,7 +93,8 @@ function registry(req, res, which, token, path, body, base) {
     }
     const versions = {};
     for (const [v, m] of Object.entries(pkg.versions)) {
-      versions[v] = { name, version: v, dist: { integrity: m.integrity, tarball: `${base}/${name}/-/x-${v}.tgz` } };
+      const shasum = m.data ? sha1(Buffer.from(m.data, "base64")) : undefined;
+      versions[v] = { name, version: v, dist: { integrity: m.integrity, shasum, tarball: `${base}/${name}/-/x-${v}.tgz` } };
     }
     return send(res, 200, { name, versions, "dist-tags": pkg.tags ?? {} });
   }

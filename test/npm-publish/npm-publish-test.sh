@@ -3,7 +3,7 @@
 # Artifactory. Needs bash, node, npm, jq and curl. No network access or real credentials.
 #
 # The fake runs on the first node on PATH. To test the script with another npm, put that node's
-# bin folder in SCRIPT_PATH, e.g. SCRIPT_PATH=~/.nvm/versions/node/v18.20.8/bin for npm 10.
+# bin folder in SCRIPT_PATH, e.g. SCRIPT_PATH=~/.nvm/versions/node/v6.17.1/bin for npm 3.
 #
 # Usage: test/npm-publish/npm-publish-test.sh
 set -euo pipefail

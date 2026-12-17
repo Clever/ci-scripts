@@ -42,7 +42,7 @@
 # Registry commands run outside the checkout with their own npm config, so the npmjs token and the
 # project's .npmrc never reach the registry. The Artifactory credential is written only to a
 # private temporary folder that's deleted when the script exits. Credentials are never printed.
-# Uses node rather than jq, which older images lack. Needs npm 7.18 or later (--pack-destination).
+# Uses node rather than jq, which older images lack. Works on npm 3 (Node 6) and later.
 
 set -eo pipefail
 
@@ -101,13 +101,29 @@ sha512_sri() {
 
 # npm commands against each registry, run from the private folder so the project's .npmrc (which
 # may point @clever at a registry) doesn't apply. npmjs uses ~/.npmrc; the registry uses its own
-# config, so the npmjs token is never sent there.
-npmjs_npm() { (cd "$WORK" && npm "$@" --registry "$NPMJS_REGISTRY"); }
-art_npm() { (cd "$WORK" && npm "$@" --registry "$ART_NPM" --userconfig "$ART_RC"); }
+# config, so the npmjs token is never sent there. --@clever:registry wins over a
+# publishConfig.registry in package.json, which npm 6 and older prefer to --registry.
+npmjs_npm() { (cd "$WORK" && npm "$@" --registry "$NPMJS_REGISTRY" "--@clever:registry=$NPMJS_REGISTRY" "${OLD_NPM[@]}"); }
+art_npm() { (cd "$WORK" && npm "$@" --registry "$ART_NPM" "--@clever:registry=$ART_NPM" --userconfig "$ART_RC" "${OLD_NPM[@]}"); }
 
-# run_script NAME: run the package's NAME script, if it has one. --ignore-scripts stops npm adding
-# pre and post scripts that `npm publish <folder>` never ran.
-run_script() { (cd "$PACKAGE_DIR" && npm run "$1" --if-present --ignore-scripts); }
+# Old images still run npm 3 (Node 6) and npm 6 (Node 10 to 14), so the script works on those too.
+# npm 3 reuses registry metadata it fetched in the last 10 seconds (npm 5 replaced that with
+# --prefer-online), so it's told not to.
+NPM_MAJOR=$(npm -v | cut -d. -f1)
+OLD_NPM=()
+if [[ "$NPM_MAJOR" -lt 5 ]]; then OLD_NPM=(--cache-min=0); fi
+
+# run_script NAME: run the package's NAME script, if it has one, and not its pre and post scripts,
+# which `npm publish <folder>` doesn't run. npm 6 and older skip the script itself under
+# --ignore-scripts, so there it runs with its pre and post scripts; for prepublishOnly and
+# postpublish those don't exist in practice.
+run_script() {
+    if [[ "$NPM_MAJOR" -ge 7 ]]; then
+        (cd "$PACKAGE_DIR" && npm run "$1" --if-present --ignore-scripts)
+    else
+        (cd "$PACKAGE_DIR" && npm run "$1" --if-present)
+    fi
+}
 
 # has_version npmjs|art SPEC: whether that registry already has SPEC (name@version).
 has_version() {
@@ -201,9 +217,8 @@ publish_to_registry() {
     if has_version art "$SPEC"; then
         echo "Skipped the registry, ${SPEC} already published there."
     else
-        # --registry on the command line takes priority over publishConfig.registry in current
-        # npm. The check below catches an older npm that sent it elsewhere.
-        if ! art_npm publish "$tarball"; then
+        # --ignore-scripts: npm 3 runs a tarball's publish scripts, which run once, below.
+        if ! art_npm publish "$tarball" --ignore-scripts; then
             echo "Publishing ${SPEC} to the registry failed." >&2
             return 1
         fi
@@ -227,21 +242,23 @@ publish_to_registry() {
     echo "Checked ${SPEC}: the registry's copy matches the packed tarball."
 }
 
-# pack_package DIR: pack $PACKAGE_DIR the way `npm publish <folder>` does into the empty folder DIR,
-# and print the tarball's path. prepublishOnly runs first, then `npm pack` runs prepack, prepare
-# and postpack. The tarball is found by listing DIR, because lifecycle scripts print to the same
-# stdout as npm pack.
+# pack_package DIR: pack $PACKAGE_DIR the way `npm publish <folder>` does, move the tarball into
+# the empty folder DIR, and print its path. prepublishOnly runs first, then `npm pack` runs
+# prepack, prepare and postpack (npm 3 runs prepublish instead). npm writes the tarball into the
+# package folder under a name made from the package's name and version: --pack-destination would
+# avoid that, but needs npm 7.18.
 pack_package() {
-    local dir="$1" tarballs
+    local dir="$1" filename
     mkdir -p "$dir"
+    filename=$(node -e 'const p = require(process.argv[1]); process.stdout.write(p.name.replace(/^@/, "").replace("/", "-") + "-" + p.version + ".tgz")' "$PACKAGE_DIR/package.json")
     run_script prepublishOnly >&2
-    (cd "$PACKAGE_DIR" && npm pack --pack-destination "$dir") >&2
-    tarballs=("$dir"/*.tgz)
-    if [[ "${#tarballs[@]}" != 1 || ! -f "${tarballs[0]}" ]]; then
-        echo "npm pack didn't produce exactly one tarball in $dir" >&2
+    (cd "$PACKAGE_DIR" && rm -f -- "$filename" && npm pack) >&2
+    if [[ ! -f "$PACKAGE_DIR/$filename" ]]; then
+        echo "npm pack didn't produce $filename in $PACKAGE_DIR" >&2
         return 1
     fi
-    printf '%s' "${tarballs[0]}"
+    mv -- "$PACKAGE_DIR/$filename" "$dir/"
+    printf '%s' "$dir/$filename"
 }
 
 # fetch_tarball npmjs|art DIR: download that registry's tarball for $SPEC into the empty folder
@@ -251,9 +268,9 @@ fetch_tarball() {
     local which="$1" dir="$2" tarballs
     mkdir -p "$dir"
     if [[ "$which" == art ]]; then
-        (cd "$dir" && npm pack "$SPEC" --registry "$ART_NPM" --userconfig "$ART_RC") >&2 || return 1
+        (cd "$dir" && npm pack "$SPEC" --ignore-scripts --registry "$ART_NPM" "--@clever:registry=$ART_NPM" --userconfig "$ART_RC" "${OLD_NPM[@]}") >&2 || return 1
     else
-        (cd "$dir" && npm pack "$SPEC" --registry "$NPMJS_REGISTRY") >&2 || return 1
+        (cd "$dir" && npm pack "$SPEC" --ignore-scripts --registry "$NPMJS_REGISTRY" "--@clever:registry=$NPMJS_REGISTRY" "${OLD_NPM[@]}") >&2 || return 1
     fi
     tarballs=("$dir"/*.tgz)
     [[ "${#tarballs[@]}" == 1 && -f "${tarballs[0]}" ]] || return 1
@@ -364,7 +381,7 @@ PUBLISHED=false
 FAILED=false
 if [[ "$TO_NPMJS" == true ]]; then
     echo "Publishing package to NPM..."
-    if npmjs_npm publish "$TARBALL"; then
+    if npmjs_npm publish "$TARBALL" --ignore-scripts; then
         ON_NPMJS=true
         echo "Published successfully."
     elif [[ "$NPMJS" == unknown ]] && has_version npmjs "$SPEC"; then
@@ -402,8 +419,13 @@ fi
 # The publish and postpublish scripts, once, after the first run that published this version. A
 # re-run that only copies the registry's version to npmjs doesn't run them again.
 if [[ "$PUBLISHED" == true && "$FROM_REGISTRY" != true ]]; then
-    run_script publish
-    run_script postpublish
+    if [[ "$NPM_MAJOR" -ge 7 ]] || [[ "$(node -p 'Boolean((require(process.argv[1]).scripts || {}).publish)' "$PACKAGE_DIR/package.json")" != true ]]; then
+        run_script publish
+        run_script postpublish
+    else
+        # npm 6 and older run postpublish (and prepublish, again) around a publish script.
+        run_script publish
+    fi
 fi
 
 if [[ "$FAILED" == true ]]; then
