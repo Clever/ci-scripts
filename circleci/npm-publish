@@ -1,43 +1,434 @@
 #!/bin/bash
 
-# Authenticates to NPM and publishes a package.
+# Publishes an npm package to npmjs and, for @clever packages, to Clever's Artifactory registry.
+# Behaves like the npm-publish script in Clever/circleci-orbs (INFRA-1674, INFRA-1883).
 #
 # Usage:
 #
 #   npm-publish [NPM_TOKEN] [PACKAGE_DIR]
+#   npm-publish [PACKAGE_DIR]           # no npmjs token: Artifactory only
 #
-# Sets up an npmrc file using NPM_TOKEN.
-# Publish the package in directory PACKAGE_DIR.
+# npmjs gets what it got before this change: the version is skipped if npmjs already has it, and
+# otherwise published with the same lifecycle scripts as `npm publish <folder>` (prepublishOnly,
+# prepack, prepare, postpack, publish, postpublish, each once). The package is packed once, and the
+# same tarball goes to both registries, so both copies have the same integrity hash:
+#
+#   @clever/*        npmjs and the registry
+#   any other name   npmjs only (public packages, such as kayvee)
+#
+# The registry doesn't depend on npmjs, which is going away. Without NPM_TOKEN, npmjs is skipped.
+# If the npmjs publish fails, the script warns and still publishes to the registry, and the job
+# passes as long as the version landed in one of them. A re-run then publishes the registry's copy
+# to npmjs, so npmjs never gets a different build of the same version. If npmjs already had the
+# version before this run, npmjs is skipped and the registry gets npmjs's own tarball, not a
+# rebuild, because lockfiles pin npmjs's integrity hash.
+#
+# For the registry, the job's CircleCI OIDC token is exchanged for a Publisher credential, which
+# Artifactory issues only to projects in tf-core's artifactory/allowlists/publishers.yaml, on their
+# default branch. If the project gets no Publisher credential, the script warns and skips the
+# registry. Once the project is listed, re-running the job copies the version from npmjs. If a
+# Publisher credential is issued and the registry publish or copy fails, the job fails.
+#
+# With NPM_TOKEN, the npmjs token is written to ~/.npmrc, as before. The script fails if ~/.npmrc
+# already exists.
+#
+# Optional environment:
+#   ARTIFACTORY_URL          Default https://cleverinc.jfrog.io
+#   ARTIFACTORY_NPM_REPO     Default npm-hosted
+#   NPMJS_REGISTRY           Default https://registry.npmjs.org/
+#   INTEGRITY_RETRY_SECONDS  Base backoff for re-reading the registry's copy after a publish.
+#                            Default 2.
+#
+# Registry commands run outside the checkout with their own npm config, so the npmjs token and the
+# project's .npmrc never reach the registry. The Artifactory credential is written only to a
+# private temporary folder that's deleted when the script exits. Credentials are never printed.
+# Uses node rather than jq, which older images lack. Works on npm 3 (Node 6) and later.
 
-set -e
+set -eo pipefail
 
-# User supplied args
-NPM_TOKEN=$1
-if [[ -z $NPM_TOKEN ]]; then echo "Missing arg1 NPM_TOKEN" && exit 1; fi
-PACKAGE_DIR=$2
-if [[ -z $PACKAGE_DIR ]]; then echo "Missing arg2 PACKAGE_DIR" && exit 1; fi
+# User supplied args. When NPM_TOKEN is empty, `npm-publish $NPM_TOKEN ./` arrives as one argument.
+if [[ $# -eq 1 && -d "$1" ]]; then
+    NPM_TOKEN=""
+    PACKAGE_DIR=$1
+else
+    NPM_TOKEN=$1
+    if [[ -z $NPM_TOKEN ]]; then echo "Missing arg1 NPM_TOKEN" && exit 1; fi
+    PACKAGE_DIR=$2
+    if [[ -z $PACKAGE_DIR ]]; then echo "Missing arg2 PACKAGE_DIR" && exit 1; fi
+fi
+if [[ ! -f "$PACKAGE_DIR/package.json" ]]; then echo "No package.json in $PACKAGE_DIR" && exit 1; fi
+PACKAGE_DIR="$(cd "$PACKAGE_DIR" && pwd)"
 
-NPM_REGISTRY=registry.npmjs.org
 NPMRC=$HOME/.npmrc
-echo "Setting up $NPMRC ..."
+ARTIFACTORY_URL="${ARTIFACTORY_URL:-https://cleverinc.jfrog.io}"
+ARTIFACTORY_URL="${ARTIFACTORY_URL%/}"
+ARTIFACTORY_NPM_REPO="${ARTIFACTORY_NPM_REPO:-npm-hosted}"
+ART_NPM="$ARTIFACTORY_URL/artifactory/api/npm/$ARTIFACTORY_NPM_REPO/"
+NPMJS_REGISTRY="${NPMJS_REGISTRY:-https://registry.npmjs.org/}"
+NPMJS_REGISTRY="${NPMJS_REGISTRY%/}/"
+INTEGRITY_RETRY_SECONDS="${INTEGRITY_RETRY_SECONDS:-2}"
 
-if [ -f $NPMRC ];
-then
-    echo "$NPMRC already exists, but publish script expects it to not yet exist."
+WORK=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/npm-publish.XXXXXXXX")
+cleanup() {
+    case "${WORK:-}" in
+        */npm-publish.????????) [[ -d "$WORK" ]] && rm -rf -- "${WORK:?}" ;;
+    esac
+}
+trap cleanup EXIT
+ART_RC="$WORK/artifactory.npmrc"
+(umask 077 && : >"$ART_RC")
+
+# ---------------------------------------------------------------------------------------------
+# Helpers
+
+# json_get PATH: prints the string at PATH (such as access_token or errors.0.message) in the JSON
+# on stdin, or nothing.
+json_get() {
+    node -e '
+        let s = "";
+        process.stdin.on("data", (d) => (s += d)).on("end", () => {
+            try {
+                let v = JSON.parse(s);
+                for (const k of process.argv[1].split(".")) v = v == null ? undefined : v[k];
+                if (typeof v === "string") process.stdout.write(v);
+            } catch (e) {}
+        });' "$1"
+}
+
+sha512_sri() {
+    node -e 'process.stdout.write("sha512-" + require("crypto").createHash("sha512").update(require("fs").readFileSync(process.argv[1])).digest("base64"))' "$1"
+}
+
+# npm commands against each registry, run from the private folder so the project's .npmrc (which
+# may point @clever at a registry) doesn't apply. npmjs uses ~/.npmrc; the registry uses its own
+# config, so the npmjs token is never sent there. --@clever:registry wins over a
+# publishConfig.registry in package.json, which npm 6 and older prefer to --registry.
+npmjs_npm() { (cd "$WORK" && npm "$@" --registry "$NPMJS_REGISTRY" "--@clever:registry=$NPMJS_REGISTRY" "${OLD_NPM[@]}"); }
+art_npm() { (cd "$WORK" && npm "$@" --registry "$ART_NPM" "--@clever:registry=$ART_NPM" --userconfig "$ART_RC" "${OLD_NPM[@]}"); }
+
+# Old images still run npm 3 (Node 6) and npm 6 (Node 10 to 14), so the script works on those too.
+# npm 3 reuses registry metadata it fetched in the last 10 seconds (npm 5 replaced that with
+# --prefer-online), so it's told not to.
+NPM_MAJOR=$(npm -v | cut -d. -f1)
+OLD_NPM=()
+if [[ "$NPM_MAJOR" -lt 5 ]]; then OLD_NPM=(--cache-min=0); fi
+
+# run_script NAME: run the package's NAME script, if it has one, and not its pre and post scripts,
+# which `npm publish <folder>` doesn't run. npm 6 and older skip the script itself under
+# --ignore-scripts, so there it runs with its pre and post scripts; for prepublishOnly and
+# postpublish those don't exist in practice.
+run_script() {
+    if [[ "$NPM_MAJOR" -ge 7 ]]; then
+        (cd "$PACKAGE_DIR" && npm run "$1" --if-present --ignore-scripts)
+    else
+        (cd "$PACKAGE_DIR" && npm run "$1" --if-present)
+    fi
+}
+
+# has_version npmjs|art SPEC: whether that registry already has SPEC (name@version).
+has_version() {
+    local out
+    out="$("${1}_npm" view "$2" version 2>/dev/null || true)"
+    [[ -n "$out" && "$out" != "undefined" ]]
+}
+
+# npmjs_state: "published" if npmjs has $SPEC, "missing" if it doesn't, "unknown" if npmjs couldn't
+# be asked (no token, or an error other than a 404).
+npmjs_state() {
+    local out err="$WORK/npmjs-view.err"
+    [[ -n "$NPM_TOKEN" ]] || { echo unknown; return 0; }
+    out="$(npmjs_npm view "$SPEC" version 2>"$err" || true)"
+    if [[ -n "$out" && "$out" != "undefined" ]]; then
+        echo published
+    elif grep -q E404 "$err"; then
+        echo missing
+    else
+        echo unknown
+    fi
+}
+
+# ---------------------------------------------------------------------------------------------
+# Registry credential
+
+# Requested once. ART_STATE: "" not requested yet, "publisher" issued, "skip" not available.
+ART_STATE=""
+
+# Exchange the job's CircleCI OIDC token for an Artifactory credential. Sets ART_STATE.
+get_registry_credential() {
+    local attempt status=000 reason token scope
+    ART_STATE=skip
+    if [[ -z "${CIRCLE_OIDC_TOKEN_V2:-}" ]]; then
+        echo "WARNING: no CircleCI OIDC token, so not publishing to the registry."
+        return 0
+    fi
+    for attempt in 1 2 3; do
+        rm -f "$WORK/exchange.json"
+        status=$(node -e 'process.stdout.write(JSON.stringify({
+                    grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+                    subject_token_type: "urn:ietf:params:oauth:token-type:id_token",
+                    subject_token: process.env.CIRCLE_OIDC_TOKEN_V2,
+                    provider_name: "circleci"
+                }))' |
+            curl -sS --connect-timeout 10 --max-time 60 -o "$WORK/exchange.json" -w '%{http_code}' \
+                -X POST -H 'Content-Type: application/json' --data-binary @- \
+                "$ARTIFACTORY_URL/access/api/v1/oidc/token" 2>/dev/null) || status=000
+        case "$status" in
+            000 | 429 | 5??) [[ "$attempt" == 3 ]] || sleep $((attempt * 2 + RANDOM % 3)) ;;
+            *) break ;;
+        esac
+    done
+
+    if [[ "$status" != 200 ]]; then
+        reason=$( (json_get errors.0.message <"$WORK/exchange.json" 2>/dev/null || true) | head -c 300)
+        echo "WARNING: Artifactory gave this project no credential ($status${reason:+: $reason}), so not publishing to the registry."
+        echo "  To publish to the registry, add CircleCI project ${CIRCLE_PROJECT_ID:-<project ID>} (${CIRCLE_PROJECT_REPONAME:-this repo}) to"
+        echo "  artifactory/allowlists/publishers.yaml in Clever/tf-core, then re-run this job: it copies the version npmjs has."
+        return 0
+    fi
+
+    token=$(json_get access_token <"$WORK/exchange.json")
+    scope=$(json_get scope <"$WORK/exchange.json")
+    rm -f "$WORK/exchange.json"
+    if [[ -z "$token" ]]; then
+        echo "WARNING: Artifactory's response had no credential, so not publishing to the registry."
+        return 0
+    fi
+    # A Reader credential can't publish. That's what a listed project gets on a branch other than
+    # its default branch, and what a project on readers.yaml gets.
+    if [[ -n "$scope" && "$scope" != *ci-publisher-* ]]; then
+        echo "WARNING: Artifactory issued an install-only credential on ${CIRCLE_BRANCH:-${CIRCLE_TAG:-this ref}}, so not publishing to the registry."
+        echo "  Publisher credentials are issued only on the default_branch in artifactory/allowlists/publishers.yaml (Clever/tf-core)."
+        return 0
+    fi
+    printf '//%s:_authToken=%s\n' "${ART_NPM#*://}" "$token" >"$ART_RC"
+    ART_STATE=publisher
+}
+
+# ---------------------------------------------------------------------------------------------
+# Publishing
+
+# publish_to_registry TARBALL SRI: returns 0 if the registry has $SPEC with this tarball's
+# integrity, 2 if the project has no Publisher credential (a warning), 1 on failure.
+publish_to_registry() {
+    local tarball="$1" sri="$2" registry_sri attempt
+    [[ -n "$ART_STATE" ]] || get_registry_credential
+    [[ "$ART_STATE" == publisher ]] || return 2
+
+    if has_version art "$SPEC"; then
+        echo "Skipped the registry, ${SPEC} already published there."
+    else
+        # --ignore-scripts: npm 3 runs a tarball's publish scripts, which run once, below.
+        if ! art_npm publish "$tarball" --ignore-scripts; then
+            echo "Publishing ${SPEC} to the registry failed." >&2
+            return 1
+        fi
+        echo "Published ${SPEC} to the registry."
+    fi
+
+    # Checked against the packed tarball, not npmjs, which may not have it. Right after a publish,
+    # the registry's metadata can lag behind and show no copy yet, so an empty answer is retried
+    # with backoff (2, 4, 8 and 16 seconds, plus jitter). --prefer-online skips npm's own cache of
+    # the earlier read. A copy that's there but different fails at once.
+    for attempt in 1 2 3 4 5; do
+        registry_sri="$(art_npm view "$SPEC" dist.integrity --prefer-online 2>/dev/null || true)"
+        [[ -z "$registry_sri" && "$attempt" -lt 5 ]] || break
+        echo "The registry doesn't show ${SPEC} yet; checking again (attempt $attempt of 5)."
+        sleep "$((INTEGRITY_RETRY_SECONDS * (1 << (attempt - 1)) + RANDOM % (INTEGRITY_RETRY_SECONDS + 1)))"
+    done
+    if [[ "$registry_sri" != "$sri" ]]; then
+        echo "The registry's copy of ${SPEC} doesn't match the packed tarball: packed $sri, registry ${registry_sri:-missing}." >&2
+        return 1
+    fi
+    echo "Checked ${SPEC}: the registry's copy matches the packed tarball."
+}
+
+# pack_package DIR: pack $PACKAGE_DIR the way `npm publish <folder>` does, move the tarball into
+# the empty folder DIR, and print its path. prepublishOnly runs first, then `npm pack` runs
+# prepack, prepare and postpack (npm 3 runs prepublish instead). npm writes the tarball into the
+# package folder under a name made from the package's name and version: --pack-destination would
+# avoid that, but needs npm 7.18.
+pack_package() {
+    local dir="$1" filename
+    mkdir -p "$dir"
+    filename=$(node -e 'const p = require(process.argv[1]); process.stdout.write(p.name.replace(/^@/, "").replace("/", "-") + "-" + p.version + ".tgz")' "$PACKAGE_DIR/package.json")
+    run_script prepublishOnly >&2
+    (cd "$PACKAGE_DIR" && rm -f -- "$filename" && npm pack) >&2
+    if [[ ! -f "$PACKAGE_DIR/$filename" ]]; then
+        echo "npm pack didn't produce $filename in $PACKAGE_DIR" >&2
+        return 1
+    fi
+    mv -- "$PACKAGE_DIR/$filename" "$dir/"
+    printf '%s' "$dir/$filename"
+}
+
+# fetch_tarball npmjs|art DIR: download that registry's tarball for $SPEC into the empty folder
+# DIR, without running any scripts, and print its path. npm checks the download against the
+# registry's integrity hash.
+fetch_tarball() {
+    local which="$1" dir="$2" tarballs
+    mkdir -p "$dir"
+    if [[ "$which" == art ]]; then
+        (cd "$dir" && npm pack "$SPEC" --ignore-scripts --registry "$ART_NPM" "--@clever:registry=$ART_NPM" --userconfig "$ART_RC" "${OLD_NPM[@]}") >&2 || return 1
+    else
+        (cd "$dir" && npm pack "$SPEC" --ignore-scripts --registry "$NPMJS_REGISTRY" "--@clever:registry=$NPMJS_REGISTRY" "${OLD_NPM[@]}") >&2 || return 1
+    fi
+    tarballs=("$dir"/*.tgz)
+    [[ "${#tarballs[@]}" == 1 && -f "${tarballs[0]}" ]] || return 1
+    printf '%s' "${tarballs[0]}"
+}
+
+# copy_npmjs_to_registry: npmjs already has $SPEC, so the registry gets npmjs's own tarball, not
+# this job's build, which may not be byte-identical (lockfiles pin npmjs's integrity hash). If the
+# registry already has $SPEC, its copy must match npmjs's. Exits 1 if a Publisher credential was
+# issued and the copy fails or doesn't match.
+copy_npmjs_to_registry() {
+    local tarball npmjs_sri registry_sri rc=0
+    [[ -n "$ART_STATE" ]] || get_registry_credential
+    [[ "$ART_STATE" == publisher ]] || return 0
+
+    if has_version art "$SPEC"; then
+        npmjs_sri="$(npmjs_npm view "$SPEC" dist.integrity 2>/dev/null || true)"
+        registry_sri="$(art_npm view "$SPEC" dist.integrity 2>/dev/null || true)"
+        if [[ -n "$npmjs_sri" && "$registry_sri" != "$npmjs_sri" ]]; then
+            echo "The registry's copy of ${SPEC} doesn't match npmjs's: npmjs $npmjs_sri, registry ${registry_sri:-missing}." >&2
+            exit 1
+        fi
+        echo "Skipped the registry, ${SPEC} already published there."
+        return 0
+    fi
+
+    echo "Copying ${SPEC} from npmjs to the registry, so both have the same bytes."
+    if ! tarball="$(fetch_tarball npmjs "$WORK/from-npmjs")"; then
+        echo "Couldn't download ${SPEC} from npmjs to copy it to the registry." >&2
+        exit 1
+    fi
+    publish_to_registry "$tarball" "$(sha512_sri "$tarball")" || rc=$?
+    [[ "$rc" != 1 ]] || exit 1
+}
+
+# ---------------------------------------------------------------------------------------------
+# Main
+
+NAME=$(node -p 'require(process.argv[1]).name' "$PACKAGE_DIR/package.json")
+VERSION=$(node -p 'require(process.argv[1]).version' "$PACKAGE_DIR/package.json")
+if [[ "$NAME" == "undefined" || "$VERSION" == "undefined" ]]; then
+    echo "Missing \"name\" or \"version\" in $PACKAGE_DIR/package.json" >&2
+    exit 1
+fi
+SPEC="$NAME@$VERSION"
+
+if [[ -n "$NPM_TOKEN" ]]; then
+    echo "Setting up $NPMRC ..."
+    if [ -f "$NPMRC" ]; then
+        echo "$NPMRC already exists, but publish script expects it to not yet exist."
+        exit 1
+    fi
+    touch "$NPMRC"
+    echo "//${NPMJS_REGISTRY#*://}:_authToken=$NPM_TOKEN" >>"$NPMRC"
+    echo "always-auth=true" >>"$NPMRC"
+else
+    echo "No NPM_TOKEN, so not publishing to npmjs."
+fi
+
+# The registry: @clever only. npm-hosted refuses other names, and serves public packages from its
+# npmjs cache.
+TO_REGISTRY=false
+TO_NPMJS=false
+if [[ "$NAME" == @clever/* ]]; then TO_REGISTRY=true; fi
+
+# npmjs, as before this change: a version npmjs already has is skipped. The registry then gets
+# npmjs's copy.
+NPMJS=$(npmjs_state)
+if [[ "$NPMJS" == published ]]; then
+    echo "Skipped publish, package ${SPEC} already published."
+    [[ "$TO_REGISTRY" != true ]] || copy_npmjs_to_registry
+    exit 0
+fi
+[[ -z "$NPM_TOKEN" ]] || TO_NPMJS=true
+if [[ "$TO_NPMJS" != true && "$TO_REGISTRY" != true ]]; then
+    echo "Nothing to publish for ${SPEC}: no NPM_TOKEN, and only @clever packages go to the registry." >&2
     exit 1
 fi
 
-touch $NPMRC
-echo "//$NPM_REGISTRY/:_authToken=$NPM_TOKEN" >> $NPMRC
-echo "always-auth=true" >> $NPMRC
+echo "Publishing package ${SPEC}..."
 
-echo "Publishing package to NPM..."
-_NPM_PACKAGE_NAME=$(cd $PACKAGE_DIR && npm list | head -n 1 | cut -d ' ' -f1)
-_EXISTING_NPM_PKG=$(npm info ${_NPM_PACKAGE_NAME} 2> /dev/null || true)
-if [ "${_EXISTING_NPM_PKG}" = "" ] || [ "${_EXISTING_NPM_PKG}" = "undefined" ]
-then
-    npm publish $PACKAGE_DIR
-    echo "Published successfully."
+# Both registries get the same tarball. If the registry already has this version (an earlier run
+# published it there but npmjs failed), npmjs gets the registry's copy instead of a rebuild.
+FROM_REGISTRY=false
+if [[ "$TO_REGISTRY" == true ]]; then
+    [[ -n "$ART_STATE" ]] || get_registry_credential
+    if [[ "$ART_STATE" == publisher ]] && has_version art "$SPEC"; then
+        if [[ "$TO_NPMJS" != true ]]; then
+            echo "Skipped the registry, ${SPEC} already published there."
+            exit 0
+        fi
+        if ! TARBALL="$(fetch_tarball art "$WORK/from-registry")"; then
+            echo "Couldn't download ${SPEC} from the registry, which has it." >&2
+            exit 1
+        fi
+        FROM_REGISTRY=true
+        echo "The registry already has ${SPEC}, so npmjs gets the registry's copy."
+    fi
+fi
+if [[ "$FROM_REGISTRY" != true ]]; then
+    TARBALL="$(pack_package "$WORK/pack")"
+fi
+SRI="$(sha512_sri "$TARBALL")"
+
+ON_NPMJS=false
+ON_REGISTRY=false
+PUBLISHED=false
+FAILED=false
+if [[ "$TO_NPMJS" == true ]]; then
+    echo "Publishing package to NPM..."
+    if npmjs_npm publish "$TARBALL" --ignore-scripts; then
+        ON_NPMJS=true
+        echo "Published successfully."
+    elif [[ "$NPMJS" == unknown ]] && has_version npmjs "$SPEC"; then
+        # npmjs couldn't be asked before, and it turns out to have had this version.
+        echo "Skipped publish, package ${SPEC} already published."
+        if [[ "$TO_REGISTRY" == true && "$FROM_REGISTRY" != true ]]; then copy_npmjs_to_registry; fi
+        exit 0
+    else
+        echo "WARNING: publishing ${SPEC} to npmjs failed."
+    fi
+fi
+
+if [[ "$FROM_REGISTRY" == true ]]; then
+    ON_REGISTRY=true
+elif [[ "$TO_REGISTRY" == true ]]; then
+    rc=0
+    publish_to_registry "$TARBALL" "$SRI" || rc=$?
+    case "$rc" in
+        0) ON_REGISTRY=true; PUBLISHED=true ;;
+        1) FAILED=true ;;
+    esac
 else
-    echo "Skipped publish, package ${_NPM_PACKAGE_NAME} already published."
+    echo "Not publishing ${SPEC} to the registry: only @clever packages are hosted there."
+fi
+[[ "$ON_NPMJS" != true ]] || PUBLISHED=true
+
+if [[ "$ON_NPMJS" != true && "$ON_REGISTRY" != true ]]; then
+    echo "${SPEC} wasn't published anywhere." >&2
+    exit 1
+fi
+if [[ "$TO_NPMJS" == true && "$ON_NPMJS" != true ]]; then
+    echo "WARNING: ${SPEC} is in the registry but not on npmjs. Re-run this job to publish the registry's copy to npmjs."
+fi
+
+# The publish and postpublish scripts, once, after the first run that published this version. A
+# re-run that only copies the registry's version to npmjs doesn't run them again.
+if [[ "$PUBLISHED" == true && "$FROM_REGISTRY" != true ]]; then
+    if [[ "$NPM_MAJOR" -ge 7 ]] || [[ "$(node -p 'Boolean((require(process.argv[1]).scripts || {}).publish)' "$PACKAGE_DIR/package.json")" != true ]]; then
+        run_script publish
+        run_script postpublish
+    else
+        # npm 6 and older run postpublish (and prepublish, again) around a publish script.
+        run_script publish
+    fi
+fi
+
+if [[ "$FAILED" == true ]]; then
+    echo "Publishing ${SPEC} to the registry failed. See the errors above." >&2
+    exit 1
 fi
